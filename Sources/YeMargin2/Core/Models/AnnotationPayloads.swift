@@ -31,6 +31,17 @@ struct HighlightAnnotationPayload: Codable, Equatable {
     let colorHex: String
 }
 
+struct TextAnnotationPayload: Codable, Equatable {
+    let textID: UUID
+    let boundsX: CGFloat
+    let boundsY: CGFloat
+    let boundsWidth: CGFloat
+    let boundsHeight: CGFloat
+    let content: String
+    let colorHex: String
+    let fontSize: CGFloat
+}
+
 extension NSColor {
     convenience init?(hex: String) {
         let hex = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)

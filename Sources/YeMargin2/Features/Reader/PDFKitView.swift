@@ -25,7 +25,13 @@ struct PDFKitView: NSViewRepresentable {
     var isEraserSelected: Bool
     var eraserMode: EraserMode
     var isDrawingEnabled: Bool
+    var isTextMode: Bool = false
+    var selectedTextID: UUID? = nil
     var onAnnotationChanged: (() -> Void)? = nil
+    var onTextBoxDrawn: ((PDFPage, NSRect) -> Void)? = nil
+    var onTextSelected: ((UUID?) -> Void)? = nil
+    var onTextMoved: ((UUID) -> Void)? = nil
+    var onTextResized: ((UUID) -> Void)? = nil
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
@@ -46,7 +52,13 @@ struct PDFKitView: NSViewRepresentable {
         overlay.isEraserSelected = isEraserSelected
         overlay.eraserMode = eraserMode
         overlay.isDrawingEnabled = isDrawingEnabled
+        overlay.isTextMode = isTextMode
+        overlay.selectedTextID = selectedTextID
         overlay.onAnnotationChanged = onAnnotationChanged
+        overlay.onTextBoxDrawn = onTextBoxDrawn
+        overlay.onTextSelected = onTextSelected
+        overlay.onTextMoved = onTextMoved
+        overlay.onTextResized = onTextResized
         overlay.wantsLayer = true
         overlay.translatesAutoresizingMaskIntoConstraints = false
 
@@ -77,11 +89,23 @@ struct PDFKitView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         if let overlay = context.coordinator.overlay {
+            let wasTextMode = overlay.isTextMode
             overlay.activePenTool = activePenTool
             overlay.isEraserSelected = isEraserSelected
             overlay.eraserMode = eraserMode
             overlay.isDrawingEnabled = isDrawingEnabled
+            overlay.isTextMode = isTextMode
+            overlay.selectedTextID = selectedTextID
             overlay.onAnnotationChanged = onAnnotationChanged
+            overlay.onTextBoxDrawn = onTextBoxDrawn
+            if wasTextMode && !isTextMode {
+                overlay.commitActiveTextEditor()
+            }
+
+            overlay.onTextSelected = onTextSelected
+            overlay.onTextMoved = onTextMoved
+            overlay.onTextResized = onTextResized
+            overlay.updateSelection()
         }
 
         if let pdfView = context.coordinator.pdfView, pdfView.document != document {
@@ -99,5 +123,20 @@ struct PDFKitView: NSViewRepresentable {
     class Coordinator {
         weak var overlay: HandwritingOverlayView?
         weak var pdfView: PDFView?
+
+        func commitActiveTextEditor() {
+            overlay?.commitActiveTextEditor()
+        }
+
+        func beginEditingAnnotation(_ annotation: PDFAnnotation) {
+            guard let overlay = overlay, let pdfView = pdfView else { return }
+            for i in 0..<pdfView.document!.pageCount {
+                guard let page = pdfView.document!.page(at: i) else { continue }
+                if page.annotations.contains(where: { $0 === annotation }) {
+                    overlay.beginEditingAnnotation(annotation, on: page)
+                    return
+                }
+            }
+        }
     }
 }

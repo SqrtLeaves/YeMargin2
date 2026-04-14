@@ -8,23 +8,216 @@ class HandwritingOverlayView: NSView {
     var activePenTool: PenTool?
     var eraserMode: EraserMode = .object
     var isDrawingEnabled: Bool = false
+    var isTextMode: Bool = false
     var isEraserSelected: Bool = false
     var onAnnotationChanged: (() -> Void)?
+    var onTextBoxDrawn: ((PDFPage, NSRect) -> Void)?
+    var selectedTextID: UUID?
+    var onTextSelected: ((UUID?) -> Void)?
+    var onTextMoved: ((UUID) -> Void)?
+    var onTextResized: ((UUID) -> Void)?
 
     private var currentPath: NSBezierPath?
     private var currentShapeLayer: CAShapeLayer?
     private var currentPage: PDFPage?
     private var pagePoints: [NSPoint] = []
 
+    // Text box drawing state
+    private var isDrawingTextBox = false
+    private var textBoxStartViewPoint = NSPoint.zero
+    private var textBoxStartPage: PDFPage?
+    private var textBoxPreviewLayer: CAShapeLayer?
+
+    // Text interaction state
+    private var isDraggingText = false
+    private var isResizingText = false
+    private var resizeHandleIndex = -1
+    private var dragStartViewPoint = NSPoint.zero
+    private var dragStartBounds = NSRect.zero
+    private var dragStartPage: PDFPage?
+    private var dragAnnotationID: UUID?
+    private var selectionLayer: CAShapeLayer?
+
+    // Inline editor
+    private var activeTextEditor: NSTextView?
+    private var activeTextEditorContainer: NSScrollView?
+    private var editingAnnotation: PDFAnnotation?
+    private var editingPage: PDFPage?
+
     override var acceptsFirstResponder: Bool { true }
 
+    // MARK: - Public
+
+    func commitActiveTextEditor() {
+        guard let editor = activeTextEditor,
+              let annotation = editingAnnotation,
+              let page = editingPage else { return }
+
+        let text = editor.string
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            page.removeAnnotation(annotation)
+            if selectedTextID != nil {
+                onTextSelected?(nil)
+                removeSelectionFrame()
+            }
+        } else {
+            annotation.contents = text
+        }
+
+        activeTextEditorContainer?.removeFromSuperview()
+        activeTextEditor = nil
+        activeTextEditorContainer = nil
+        editingAnnotation = nil
+        editingPage = nil
+
+        forceRedraw(pdfView: pdfView, page: page)
+        onAnnotationChanged?()
+    }
+
+    func beginEditingAnnotation(_ annotation: PDFAnnotation, on page: PDFPage) {
+        commitActiveTextEditor()
+
+        guard let pdfView = pdfView else { return }
+        let viewBounds = pdfView.convert(annotation.bounds, from: page)
+
+        let scrollView = NSScrollView(frame: viewBounds)
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.backgroundColor = .clear
+        scrollView.drawsBackground = false
+
+        let textView = NSTextView(frame: scrollView.bounds)
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width, .height]
+        textView.textContainer?.containerSize = NSSize(width: scrollView.bounds.width, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.backgroundColor = .clear
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.isFieldEditor = false
+        textView.string = annotation.contents ?? ""
+        textView.font = annotation.font ?? NSFont.systemFont(ofSize: 16)
+        textView.textColor = annotation.fontColor ?? .black
+        textView.insertionPointColor = annotation.fontColor ?? .black
+
+        scrollView.documentView = textView
+        addSubview(scrollView)
+
+        activeTextEditorContainer = scrollView
+        activeTextEditor = textView
+        editingAnnotation = annotation
+        editingPage = page
+
+        window?.makeFirstResponder(textView)
+        textView.selectAll(nil)
+    }
+
+    func updateSelection() {
+        drawSelectionFrame()
+    }
+
+    // MARK: - Mouse Events
+
     override func mouseDown(with event: NSEvent) {
-        guard isDrawingEnabled, let pdfView = pdfView else {
+        guard let pdfView = pdfView else {
             super.mouseDown(with: event)
             return
         }
 
         let location = pdfView.convert(event.locationInWindow, from: nil)
+
+        // If clicking inside active text editor, let it handle the event
+        if let container = activeTextEditorContainer, container.frame.contains(location) {
+            super.mouseDown(with: event)
+            return
+        }
+
+        // Click outside editor: commit first
+        commitActiveTextEditor()
+
+        if isTextMode {
+            // Try hitting existing text annotation
+            if let hit = hitTestTextAnnotation(at: location) {
+                if event.clickCount == 2 {
+                    onTextSelected?(hit.id)
+                    drawSelectionFrame()
+                    beginEditingAnnotation(hit.annotation, on: hit.page)
+                    return
+                }
+
+                dragAnnotationID = hit.id
+                dragStartPage = hit.page
+                dragStartBounds = hit.annotation.bounds
+                dragStartViewPoint = location
+                onTextSelected?(hit.id)
+
+                let viewBounds = pdfView.convert(hit.annotation.bounds, from: hit.page)
+                let handles = handleBoundsFor(viewBounds)
+                if let idx = handles.firstIndex(where: { $0.insetBy(dx: -4, dy: -4).contains(location) }) {
+                    isResizingText = true
+                    resizeHandleIndex = idx
+                } else {
+                    isDraggingText = true
+                }
+                drawSelectionFrame()
+                return
+            }
+
+            // Start drawing new text box
+            guard let page = pdfView.page(for: location, nearest: true) else {
+                super.mouseDown(with: event)
+                return
+            }
+            textBoxStartViewPoint = location
+            textBoxStartPage = page
+            isDrawingTextBox = true
+
+            if selectedTextID != nil {
+                onTextSelected?(nil)
+                removeSelectionFrame()
+            }
+            return
+        }
+
+        // Try text annotation interaction even in non-text modes
+        if let hit = hitTestTextAnnotation(at: location) {
+            if event.clickCount == 2 {
+                beginEditingAnnotation(hit.annotation, on: hit.page)
+                return
+            }
+
+            dragAnnotationID = hit.id
+            dragStartPage = hit.page
+            dragStartBounds = hit.annotation.bounds
+            dragStartViewPoint = location
+            onTextSelected?(hit.id)
+
+            let viewBounds = pdfView.convert(hit.annotation.bounds, from: hit.page)
+            let handles = handleBoundsFor(viewBounds)
+            if let idx = handles.firstIndex(where: { $0.insetBy(dx: -4, dy: -4).contains(location) }) {
+                isResizingText = true
+                resizeHandleIndex = idx
+            } else {
+                isDraggingText = true
+            }
+            drawSelectionFrame()
+            return
+        }
+
+        if selectedTextID != nil {
+            onTextSelected?(nil)
+            removeSelectionFrame()
+        }
+
+        guard isDrawingEnabled else {
+            super.mouseDown(with: event)
+            return
+        }
 
         if isEraserSelected {
             erase(at: location)
@@ -63,12 +256,88 @@ class HandwritingOverlayView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard isDrawingEnabled, let pdfView = pdfView else {
+        guard let pdfView = pdfView else {
             super.mouseDragged(with: event)
             return
         }
 
         let location = pdfView.convert(event.locationInWindow, from: nil)
+
+        if isDrawingTextBox {
+            let rect = NSRect(
+                x: min(textBoxStartViewPoint.x, location.x),
+                y: min(textBoxStartViewPoint.y, location.y),
+                width: abs(location.x - textBoxStartViewPoint.x),
+                height: abs(location.y - textBoxStartViewPoint.y)
+            )
+            updateTextBoxPreview(rect: rect)
+            return
+        }
+
+        if isDraggingText, let page = dragStartPage, let annotationID = dragAnnotationID {
+            let deltaX = (location.x - dragStartViewPoint.x) / max(pdfView.scaleFactor, 0.001)
+            let deltaY = (location.y - dragStartViewPoint.y) / max(pdfView.scaleFactor, 0.001)
+
+            if let annotation = findTextAnnotation(by: annotationID) {
+                var newBounds = annotation.bounds
+                newBounds.origin.x = dragStartBounds.origin.x + deltaX
+                newBounds.origin.y = dragStartBounds.origin.y + deltaY
+                annotation.bounds = newBounds
+                forceRedraw(pdfView: pdfView, page: page)
+                drawSelectionFrame()
+            }
+            return
+        }
+
+        if isResizingText, let page = dragStartPage, let annotationID = dragAnnotationID {
+            let deltaX = (location.x - dragStartViewPoint.x) / max(pdfView.scaleFactor, 0.001)
+            let deltaY = (location.y - dragStartViewPoint.y) / max(pdfView.scaleFactor, 0.001)
+
+            if let annotation = findTextAnnotation(by: annotationID) {
+                var newBounds = dragStartBounds
+                switch resizeHandleIndex {
+                case 0: // top-left
+                    newBounds.origin.x += deltaX
+                    newBounds.size.width -= deltaX
+                    newBounds.origin.y += deltaY
+                    newBounds.size.height -= deltaY
+                case 1: // top-center
+                    newBounds.origin.y += deltaY
+                    newBounds.size.height -= deltaY
+                case 2: // top-right
+                    newBounds.size.width += deltaX
+                    newBounds.origin.y += deltaY
+                    newBounds.size.height -= deltaY
+                case 3: // middle-left
+                    newBounds.origin.x += deltaX
+                    newBounds.size.width -= deltaX
+                case 4: // middle-right
+                    newBounds.size.width += deltaX
+                case 5: // bottom-left
+                    newBounds.origin.x += deltaX
+                    newBounds.size.width -= deltaX
+                    newBounds.size.height += deltaY
+                case 6: // bottom-center
+                    newBounds.size.height += deltaY
+                case 7: // bottom-right
+                    newBounds.size.width += deltaX
+                    newBounds.size.height += deltaY
+                default:
+                    break
+                }
+                newBounds.size.width = max(20, newBounds.size.width)
+                newBounds.size.height = max(20, newBounds.size.height)
+                annotation.bounds = newBounds
+                forceRedraw(pdfView: pdfView, page: page)
+                drawSelectionFrame()
+            }
+            return
+        }
+
+        guard isDrawingEnabled else {
+            super.mouseDragged(with: event)
+            return
+        }
 
         if isEraserSelected {
             erase(at: location)
@@ -89,6 +358,50 @@ class HandwritingOverlayView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isDrawingTextBox {
+            isDrawingTextBox = false
+            removeTextBoxPreview()
+
+            guard let pdfView = pdfView,
+                  let page = textBoxStartPage else { return }
+
+            let location = pdfView.convert(event.locationInWindow, from: nil)
+            let viewRect = NSRect(
+                x: min(textBoxStartViewPoint.x, location.x),
+                y: min(textBoxStartViewPoint.y, location.y),
+                width: abs(location.x - textBoxStartViewPoint.x),
+                height: abs(location.y - textBoxStartViewPoint.y)
+            )
+
+            guard viewRect.width >= 4, viewRect.height >= 4 else { return }
+
+            let pageRect = pdfView.convert(viewRect, to: page)
+            onTextBoxDrawn?(page, pageRect)
+            textBoxStartPage = nil
+            return
+        }
+
+        if isDraggingText {
+            isDraggingText = false
+            if let id = dragAnnotationID {
+                onTextMoved?(id)
+            }
+            dragAnnotationID = nil
+            dragStartPage = nil
+            return
+        }
+
+        if isResizingText {
+            isResizingText = false
+            resizeHandleIndex = -1
+            if let id = dragAnnotationID {
+                onTextResized?(id)
+            }
+            dragAnnotationID = nil
+            dragStartPage = nil
+            return
+        }
+
         guard isDrawingEnabled else {
             super.mouseUp(with: event)
             return
@@ -111,6 +424,128 @@ class HandwritingOverlayView: NSView {
         let annotation = createInkAnnotation(for: page, points: pagePoints, tool: tool)
         page.addAnnotation(annotation)
         onAnnotationChanged?()
+    }
+
+    // MARK: - Text Box Preview
+
+    private func updateTextBoxPreview(rect: NSRect) {
+        if textBoxPreviewLayer == nil {
+            let layer = CAShapeLayer()
+            layer.fillColor = NSColor.clear.cgColor
+            layer.strokeColor = NSColor.systemBlue.cgColor
+            layer.lineWidth = 1.5
+            layer.lineDashPattern = [4, 3]
+            self.layer?.addSublayer(layer)
+            textBoxPreviewLayer = layer
+        }
+        textBoxPreviewLayer?.path = CGPath(rect: rect, transform: nil)
+    }
+
+    private func removeTextBoxPreview() {
+        textBoxPreviewLayer?.removeFromSuperlayer()
+        textBoxPreviewLayer = nil
+    }
+
+    // MARK: - Selection Frame
+
+    private func drawSelectionFrame() {
+        removeSelectionFrame()
+        guard let pdfView = pdfView,
+              let selectedID = selectedTextID,
+              let annotation = findTextAnnotation(by: selectedID) else { return }
+
+        guard let page = pageFor(annotation: annotation) else { return }
+        let viewBounds = pdfView.convert(annotation.bounds, from: page)
+
+        let container = CAShapeLayer()
+        container.frame = bounds
+
+        let border = CAShapeLayer()
+        border.path = CGPath(rect: viewBounds, transform: nil)
+        border.fillColor = NSColor.clear.cgColor
+        border.strokeColor = NSColor.systemBlue.cgColor
+        border.lineWidth = 1.5
+        border.lineDashPattern = [4, 3]
+        container.addSublayer(border)
+
+        for handleRect in handleBoundsFor(viewBounds) {
+            let handle = CAShapeLayer()
+            handle.path = CGPath(rect: handleRect, transform: nil)
+            handle.fillColor = NSColor.systemBlue.cgColor
+            handle.strokeColor = NSColor.white.cgColor
+            handle.lineWidth = 1
+            container.addSublayer(handle)
+        }
+
+        layer?.addSublayer(container)
+        selectionLayer = container
+    }
+
+    private func removeSelectionFrame() {
+        selectionLayer?.removeFromSuperlayer()
+        selectionLayer = nil
+    }
+
+    private func handleBoundsFor(_ bounds: NSRect) -> [NSRect] {
+        let size: CGFloat = 8
+        let half = size / 2
+        let x = bounds.minX
+        let y = bounds.minY
+        let mx = bounds.midX
+        let my = bounds.midY
+        let maxX = bounds.maxX
+        let maxY = bounds.maxY
+        return [
+            NSRect(x: x - half, y: maxY - half, width: size, height: size),
+            NSRect(x: mx - half, y: maxY - half, width: size, height: size),
+            NSRect(x: maxX - half, y: maxY - half, width: size, height: size),
+            NSRect(x: x - half, y: my - half, width: size, height: size),
+            NSRect(x: maxX - half, y: my - half, width: size, height: size),
+            NSRect(x: x - half, y: y - half, width: size, height: size),
+            NSRect(x: mx - half, y: y - half, width: size, height: size),
+            NSRect(x: maxX - half, y: y - half, width: size, height: size)
+        ]
+    }
+
+    private func hitTestTextAnnotation(at viewPoint: NSPoint) -> (annotation: PDFAnnotation, page: PDFPage, id: UUID)? {
+        guard let pdfView = pdfView, let document = pdfView.document else { return nil }
+        for i in 0..<document.pageCount {
+            guard let page = document.page(at: i) else { continue }
+            for annotation in page.annotations.reversed() {
+                guard annotation.type == "FreeText",
+                      let userName = annotation.userName,
+                      let id = UUID(uuidString: userName.replacingOccurrences(of: "text:", with: "")) else { continue }
+                let viewBounds = pdfView.convert(annotation.bounds, from: page)
+                if viewBounds.insetBy(dx: -8, dy: -8).contains(viewPoint) {
+                    return (annotation, page, id)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findTextAnnotation(by id: UUID) -> PDFAnnotation? {
+        guard let pdfView = pdfView, let document = pdfView.document else { return nil }
+        for i in 0..<document.pageCount {
+            guard let page = document.page(at: i) else { continue }
+            if let annotation = page.annotations.first(where: {
+                $0.type == "FreeText" && $0.userName == "text:\(id)"
+            }) {
+                return annotation
+            }
+        }
+        return nil
+    }
+
+    private func pageFor(annotation: PDFAnnotation) -> PDFPage? {
+        guard let pdfView = pdfView, let document = pdfView.document else { return nil }
+        for i in 0..<document.pageCount {
+            guard let page = document.page(at: i) else { continue }
+            if page.annotations.contains(where: { $0 === annotation }) {
+                return page
+            }
+        }
+        return nil
     }
 
     // MARK: - Create Ink Annotation
@@ -144,7 +579,6 @@ class HandwritingOverlayView: NSView {
         let transformedPath = path.copy() as! NSBezierPath
         transformedPath.transform(using: translation)
 
-        // Use the native macOS API addBezierPath: instead of KVC for proper registration
         let sel = NSSelectorFromString("addBezierPath:")
         if annotation.responds(to: sel) {
             annotation.perform(sel, with: transformedPath)
@@ -199,9 +633,6 @@ class HandwritingOverlayView: NSView {
             return isInk && annotation.bounds.intersects(eraseRect)
         }
 
-        print("[Eraser Object] pagePoint=\(pagePoint), radius=\(radius), eraseRect=\(eraseRect)")
-        print("[Eraser Object] removing \(annotationsToRemove.count) of \(page.annotations.count) annotations")
-
         for annotation in annotationsToRemove {
             page.removeAnnotation(annotation)
         }
@@ -227,7 +658,6 @@ class HandwritingOverlayView: NSView {
         for annotation in inkAnnotations {
             guard let paths = annotation.value(forKey: "paths") as? [NSBezierPath] else { continue }
 
-            // Preserve style from userName before removal
             let styleRaw = annotation.userName?.components(separatedBy: ":").last ?? "pen"
 
             let localCenter = NSPoint(
@@ -247,7 +677,6 @@ class HandwritingOverlayView: NSView {
 
             guard !newPaths.isEmpty else { continue }
 
-            // Recompute bounds from remaining paths
             let unionBounds = newPaths.reduce(NSRect.zero) { rect, path in
                 rect.union(path.bounds)
             }.insetBy(dx: -5, dy: -5)
@@ -369,17 +798,14 @@ class HandwritingOverlayView: NSView {
         pdfView.setNeedsDisplay(pdfView.bounds)
         if let documentView = pdfView.documentView {
             documentView.setNeedsDisplay(documentView.bounds)
-            documentView.display() // force synchronous re-render
+            documentView.display()
         }
-        // Nuclear option: nudge scale to force full re-render
         DispatchQueue.main.async {
             let scale = pdfView.scaleFactor
             pdfView.scaleFactor = scale * 1.00001
             pdfView.scaleFactor = scale
         }
     }
-
-
 
     private func clipSegment(from p1: NSPoint, to p2: NSPoint, center: NSPoint, radius: CGFloat) -> [(start: NSPoint, end: NSPoint)] {
         let d1 = hypot(p1.x - center.x, p1.y - center.y)

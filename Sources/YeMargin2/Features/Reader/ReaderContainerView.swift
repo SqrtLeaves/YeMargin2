@@ -48,6 +48,7 @@ enum HighlightColor: String, CaseIterable {
 enum ReaderToolMode {
     case reading
     case handwriting
+    case text
 }
 
 struct ReaderContainerView: View {
@@ -62,6 +63,7 @@ struct ReaderContainerView: View {
     @State private var isEraserSelected: Bool = false
     @State private var showPenToolEditor: Bool = false
     @State private var persistWorkItem: DispatchWorkItem? = nil
+    @State private var selectedTextID: UUID? = nil
 
     var body: some View {
         NavigationSplitView {
@@ -77,8 +79,40 @@ struct ReaderContainerView: View {
                         isEraserSelected: isEraserSelected,
                         eraserMode: penToolManager.eraserMode,
                         isDrawingEnabled: toolMode == .handwriting,
+                        isTextMode: toolMode == .text,
+                        selectedTextID: selectedTextID,
                         onAnnotationChanged: {
                             persistAnnotations()
+                        },
+                        onTextBoxDrawn: { page, rect in
+                            let annotation = PDFAnnotation(bounds: rect, forType: .freeText, withProperties: nil)
+                            annotation.contents = ""
+                            annotation.font = NSFont.systemFont(ofSize: 16)
+                            annotation.fontColor = .black
+                            annotation.interiorColor = .clear
+                            let textID = UUID()
+                            annotation.userName = "text:\(textID)"
+                            page.addAnnotation(annotation)
+                            persistAnnotations(force: true)
+                            DispatchQueue.main.async {
+                                if let pdfView = pdfView,
+                                   let overlay = pdfView.superview?.subviews.first(where: { $0 is HandwritingOverlayView }) as? HandwritingOverlayView {
+                                    overlay.beginEditingAnnotation(annotation, on: page)
+                                    if let id = UUID(uuidString: annotation.userName?.replacingOccurrences(of: "text:", with: "") ?? "") {
+                                        selectedTextID = id
+                                        overlay.updateSelection()
+                                    }
+                                }
+                            }
+                        },
+                        onTextSelected: { id in
+                            selectedTextID = id
+                        },
+                        onTextMoved: { _ in
+                            persistAnnotations(force: true)
+                        },
+                        onTextResized: { _ in
+                            persistAnnotations(force: true)
                         }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -95,6 +129,7 @@ struct ReaderContainerView: View {
                 Picker("模式", selection: $toolMode) {
                     Text("阅读").tag(ReaderToolMode.reading)
                     Text("手写").tag(ReaderToolMode.handwriting)
+                    Text("文本").tag(ReaderToolMode.text)
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 120)
@@ -102,10 +137,13 @@ struct ReaderContainerView: View {
                 Divider()
                     .frame(height: 20)
 
-                if toolMode == .reading {
+                switch toolMode {
+                case .reading:
                     readingTools
-                } else {
+                case .handwriting:
                     handwritingTools
+                case .text:
+                    textTools
                 }
             }
         }
@@ -120,6 +158,7 @@ struct ReaderContainerView: View {
         .onDisappear {
             persistWorkItem?.cancel()
             persistAnnotations(force: true)
+            selectedTextID = nil
         }
         .sheet(isPresented: $showPenToolEditor) {
             PenToolEditorSheet { tool in
@@ -127,9 +166,9 @@ struct ReaderContainerView: View {
             }
         }
         .onChange(of: toolMode) { _, _ in
-            // Flush any pending save when leaving handwriting mode
             persistWorkItem?.cancel()
             persistAnnotations(force: true)
+            selectedTextID = nil
         }
     }
 
@@ -247,6 +286,13 @@ struct ReaderContainerView: View {
     }
 
     @ViewBuilder
+    private var textTools: some View {
+        Text("拖拽页面画出文本框")
+            .font(.caption)
+            .foregroundColor(.secondary)
+    }
+
+    @ViewBuilder
     private var sidebar: some View {
         if let document = pdfDocument {
             VStack(spacing: 0) {
@@ -293,10 +339,12 @@ struct ReaderContainerView: View {
 
                 let highlightAnnotations = page.annotations.filter { $0.type == "Highlight" }
                 for annotation in highlightAnnotations {
-                    // Migrate existing PDF-embedded highlights to SwiftData before removal
                     migrateHighlightToSwiftData(annotation, pageIndex: i)
                     page.removeAnnotation(annotation)
                 }
+
+                let textAnnotations = page.annotations.filter { $0.type == "FreeText" }
+                textAnnotations.forEach { page.removeAnnotation($0) }
             }
             try? modelContext.save()
         }
@@ -342,6 +390,10 @@ struct ReaderContainerView: View {
                 guard let payload = try? JSONDecoder().decode(HighlightAnnotationPayload.self, from: annotationRecord.payloadData) else { continue }
                 let annotation = createHighlightAnnotation(from: payload)
                 page.addAnnotation(annotation)
+            case "text":
+                guard let payload = try? JSONDecoder().decode(TextAnnotationPayload.self, from: annotationRecord.payloadData) else { continue }
+                let annotation = createTextAnnotation(from: payload)
+                page.addAnnotation(annotation)
             default:
                 break
             }
@@ -360,6 +412,36 @@ struct ReaderContainerView: View {
         let highlightID = UUID()
         annotation.userName = "highlight:\(highlightID)"
         return annotation
+    }
+
+    private func createTextAnnotation(from payload: TextAnnotationPayload) -> PDFAnnotation {
+        let bounds = NSRect(
+            x: payload.boundsX,
+            y: payload.boundsY,
+            width: payload.boundsWidth,
+            height: payload.boundsHeight
+        )
+        let annotation = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
+        annotation.contents = payload.content
+        annotation.font = NSFont.systemFont(ofSize: payload.fontSize)
+        annotation.fontColor = NSColor(hex: payload.colorHex) ?? .black
+        annotation.userName = "text:\(payload.textID)"
+        annotation.interiorColor = NSColor.white.withAlphaComponent(0.01)
+        annotation.color = .clear
+        return annotation
+    }
+
+    private func findTextAnnotation(by id: UUID) -> PDFAnnotation? {
+        guard let document = pdfDocument else { return nil }
+        for i in 0..<document.pageCount {
+            guard let page = document.page(at: i) else { continue }
+            if let annotation = page.annotations.first(where: {
+                $0.type == "FreeText" && $0.userName == "text:\(id)"
+            }) {
+                return annotation
+            }
+        }
+        return nil
     }
 
     private func createInkAnnotation(from payload: InkAnnotationPayload) -> PDFAnnotation {
@@ -540,6 +622,66 @@ struct ReaderContainerView: View {
                         updatedIDs.insert(highlightID)
                     }
                 }
+
+                // MARK: - Text annotations
+                let textAnnotations = page.annotations.filter { $0.type == "FreeText" }
+                for annotation in textAnnotations {
+                    let bounds = annotation.bounds
+                    let content = annotation.contents ?? ""
+                    let fontSize = annotation.font?.pointSize ?? 16
+                    let colorHex = annotation.fontColor?.hexString ?? "000000"
+
+                    let payload = TextAnnotationPayload(
+                        textID: UUID(),
+                        boundsX: bounds.origin.x,
+                        boundsY: bounds.origin.y,
+                        boundsWidth: bounds.width,
+                        boundsHeight: bounds.height,
+                        content: content,
+                        colorHex: colorHex,
+                        fontSize: fontSize
+                    )
+
+                    let textID: UUID
+                    if let userName = annotation.userName,
+                       let idStr = userName.components(separatedBy: ":").last,
+                       let parsedID = UUID(uuidString: idStr) {
+                        textID = parsedID
+                    } else {
+                        textID = UUID()
+                        annotation.userName = "text:\(textID)"
+                    }
+
+                    var mutablePayload = payload
+                    mutablePayload = TextAnnotationPayload(
+                        textID: textID,
+                        boundsX: payload.boundsX,
+                        boundsY: payload.boundsY,
+                        boundsWidth: payload.boundsWidth,
+                        boundsHeight: payload.boundsHeight,
+                        content: payload.content,
+                        colorHex: payload.colorHex,
+                        fontSize: payload.fontSize
+                    )
+
+                    if let data = try? JSONEncoder().encode(mutablePayload) {
+                        if let existing = existingAnnotations.first(where: { $0.id == textID }) {
+                            existing.pageIndex = i
+                            existing.payloadData = data
+                        } else {
+                            let newAnnotation = DocumentAnnotation(
+                                pageIndex: i,
+                                type: "text",
+                                payloadData: data,
+                                document: currentRecord
+                            )
+                            newAnnotation.id = textID
+                            context.insert(newAnnotation)
+                            existingAnnotations.append(newAnnotation)
+                        }
+                        updatedIDs.insert(textID)
+                    }
+                }
             }
 
             // Remove annotations that no longer exist in the PDF
@@ -612,3 +754,4 @@ struct ReaderContainerView: View {
         persistAnnotations(force: true)
     }
 }
+
