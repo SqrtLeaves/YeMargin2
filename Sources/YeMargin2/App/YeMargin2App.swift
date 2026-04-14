@@ -12,7 +12,7 @@ struct YeMargin2App: App {
         }
         .windowStyle(.titleBar)
         .defaultSize(width: 1200, height: 800)
-        .modelContainer(for: [Vault.self, Folder.self, Category.self, PDFDocumentRecord.self])
+        .modelContainer(for: [Vault.self, Folder.self, Category.self, PDFDocumentRecord.self, DocumentAnnotation.self])
     }
 }
 

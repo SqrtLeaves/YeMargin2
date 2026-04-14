@@ -17,6 +17,9 @@ class PDFDocumentRecord {
     var lastOpenedAt: Date?
     var isInTrash: Bool = false
 
+    @Relationship(deleteRule: .cascade, inverse: \DocumentAnnotation.document)
+    var annotations: [DocumentAnnotation]? = []
+
     init(filename: String, title: String, pageCount: Int, relativePath: String, vault: Vault, folder: Folder? = nil) {
         self.id = UUID()
         self.filename = filename

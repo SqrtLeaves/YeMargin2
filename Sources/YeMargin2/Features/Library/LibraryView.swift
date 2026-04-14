@@ -7,6 +7,8 @@ struct LibraryView: View {
     @Binding var navigationPath: NavigationPath
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \Category.createdAt) private var allCategories: [Category]
+    @State private var renamingRecord: PDFDocumentRecord?
+    @State private var renameText = ""
 
     init(vault: Vault, navigationPath: Binding<NavigationPath>) {
         self._viewModel = StateObject(wrappedValue: LibraryViewModel(vault: vault))
@@ -57,6 +59,16 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $viewModel.showManageCategories) {
             ManageCategoriesSheet()
+        }
+        .sheet(item: $renamingRecord) { record in
+            RenameSheet(title: record.title) { newTitle in
+                Task {
+                    await viewModel.renameRecord(record, to: newTitle, in: modelContext)
+                    renamingRecord = nil
+                }
+            } onCancel: {
+                renamingRecord = nil
+            }
         }
         .confirmationDialog("添加分类", isPresented: $viewModel.showCategorySheet, titleVisibility: .visible) {
             ForEach(allCategories, id: \.id) { category in
@@ -335,6 +347,13 @@ struct LibraryView: View {
             }
         }
 
+        Button {
+            renamingRecord = record
+            renameText = record.title
+        } label: {
+            Label("重命名", systemImage: "pencil")
+        }
+
         Menu("分类") {
             ForEach(allCategories, id: \.id) { category in
                 let isAssigned = record.categories?.contains(where: { $0.id == category.id }) ?? false
@@ -390,5 +409,50 @@ struct LibraryView: View {
             handled = true
         }
         return handled
+    }
+}
+
+struct RenameSheet: View {
+    let title: String
+    let onConfirm: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var text: String = ""
+
+    init(title: String, onConfirm: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
+        self.title = title
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+        _text = State(initialValue: title)
+    }
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Text("重命名")
+                .font(.title2)
+                .bold()
+
+            TextField("名称", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 280)
+
+            HStack(spacing: 12) {
+                Button("取消", role: .cancel) {
+                    onCancel()
+                }
+                .buttonStyle(.bordered)
+
+                Button("确认") {
+                    let trimmed = text.trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty {
+                        onConfirm(trimmed)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 320, minHeight: 160)
     }
 }

@@ -63,6 +63,12 @@ actor VaultManager {
 
         do {
             try fm.copyItem(at: sourceURL, to: finalURL)
+            // Ensure the copied file is writable so annotations can be saved later
+            var resourceValues = URLResourceValues()
+            resourceValues.isUserImmutable = false
+            var mutableURL = finalURL
+            try? mutableURL.setResourceValues(resourceValues)
+            try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: finalURL.path)
         } catch {
             throw VaultError.copyFileFailed
         }
@@ -150,5 +156,35 @@ actor VaultManager {
         let relativePath = String(destinationURL.path.dropFirst(vault.url.path.count + 1))
         record.relativePath = relativePath
         record.folder = folder
+    }
+
+    func renamePDF(record: PDFDocumentRecord, to newTitle: String) async throws {
+        guard let vault = record.vault else { return }
+        let fm = FileManager.default
+        guard let sourceURL = record.fileURL else { return }
+
+        let ext = sourceURL.pathExtension
+        let newFilename = ext.isEmpty ? newTitle : "\(newTitle).\(ext)"
+        let baseURL = sourceURL.deletingLastPathComponent()
+        var destinationURL = baseURL.appendingPathComponent(newFilename)
+
+        var counter = 1
+        let baseName = newTitle
+        while fm.fileExists(atPath: destinationURL.path) {
+            let numberedName = "\(baseName)_\(counter)"
+            destinationURL = baseURL.appendingPathComponent(ext.isEmpty ? numberedName : "\(numberedName).\(ext)")
+            counter += 1
+        }
+
+        do {
+            try fm.moveItem(at: sourceURL, to: destinationURL)
+        } catch {
+            throw VaultError.moveFileFailed
+        }
+
+        let relativePath = String(destinationURL.path.dropFirst(vault.url.path.count + 1))
+        record.filename = destinationURL.lastPathComponent
+        record.title = newTitle
+        record.relativePath = relativePath
     }
 }

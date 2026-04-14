@@ -159,6 +159,17 @@ class LibraryViewModel: ObservableObject {
         try? context.save()
     }
 
+    func renameRecord(_ record: PDFDocumentRecord, to newTitle: String, in context: ModelContext) async {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try await VaultManager.shared.renamePDF(record: record, to: trimmed)
+            try context.save()
+        } catch {
+            print("重命名失败: \(error)")
+        }
+    }
+
     func batchMove(to folder: Folder?, in context: ModelContext) async {
         let records = visibleDocuments.filter { selectedRecords.contains($0.id) }
         for record in records {

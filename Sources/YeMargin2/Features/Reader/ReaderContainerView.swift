@@ -45,13 +45,23 @@ enum HighlightColor: String, CaseIterable {
     }
 }
 
+enum ReaderToolMode {
+    case reading
+    case handwriting
+}
+
 struct ReaderContainerView: View {
     let record: PDFDocumentRecord
 
     @Environment(\.modelContext) private var modelContext
+    @StateObject private var penToolManager = PenToolManager.shared
     @State private var pdfDocument: PDFDocument?
     @State private var selectedTab: SidebarTab = .outline
     @State private var pdfView: PDFView?
+    @State private var toolMode: ReaderToolMode = .reading
+    @State private var isEraserSelected: Bool = false
+    @State private var showPenToolEditor: Bool = false
+    @State private var persistWorkItem: DispatchWorkItem? = nil
 
     var body: some View {
         NavigationSplitView {
@@ -60,8 +70,18 @@ struct ReaderContainerView: View {
         } detail: {
             Group {
                 if let document = pdfDocument {
-                    PDFKitView(document: document, pdfView: $pdfView)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    PDFKitView(
+                        document: document,
+                        pdfView: $pdfView,
+                        activePenTool: penToolManager.selectedTool,
+                        isEraserSelected: isEraserSelected,
+                        eraserMode: penToolManager.eraserMode,
+                        isDrawingEnabled: toolMode == .handwriting,
+                        onAnnotationChanged: {
+                            persistAnnotations()
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -72,36 +92,21 @@ struct ReaderContainerView: View {
         .navigationTitle(record.title)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Text("高亮")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
-                ForEach(HighlightColor.allCases, id: \.self) { color in
-                    Button {
-                        addHighlight(color: color)
-                    } label: {
-                        Circle()
-                            .fill(color.swiftUIColor)
-                            .frame(width: 18, height: 18)
-                            .overlay(
-                                Circle()
-                                    .stroke(Color.primary.opacity(0.2), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help("高亮为\(color.rawValue)")
+                Picker("模式", selection: $toolMode) {
+                    Text("阅读").tag(ReaderToolMode.reading)
+                    Text("手写").tag(ReaderToolMode.handwriting)
                 }
+                .pickerStyle(.segmented)
+                .frame(width: 120)
 
                 Divider()
                     .frame(height: 20)
 
-                Button {
-                    removeHighlight()
-                } label: {
-                    Image(systemName: "eraser")
+                if toolMode == .reading {
+                    readingTools
+                } else {
+                    handwritingTools
                 }
-                .buttonStyle(.bordered)
-                .help("清除选中区域的高亮")
             }
         }
         .onAppear {
@@ -111,6 +116,133 @@ struct ReaderContainerView: View {
         .onChange(of: record) { _, _ in
             loadDocument()
             updateLastOpened()
+        }
+        .onDisappear {
+            persistWorkItem?.cancel()
+            persistAnnotations(force: true)
+        }
+        .sheet(isPresented: $showPenToolEditor) {
+            PenToolEditorSheet { tool in
+                penToolManager.addTool(tool)
+            }
+        }
+        .onChange(of: toolMode) { _, _ in
+            // Flush any pending save when leaving handwriting mode
+            persistWorkItem?.cancel()
+            persistAnnotations(force: true)
+        }
+    }
+
+    @ViewBuilder
+    private var readingTools: some View {
+        Text("高亮")
+            .font(.caption)
+            .foregroundColor(.secondary)
+
+        ForEach(HighlightColor.allCases, id: \.self) { color in
+            Button {
+                addHighlight(color: color)
+            } label: {
+                Circle()
+                    .fill(color.swiftUIColor)
+                    .frame(width: 18, height: 18)
+                    .overlay(
+                        Circle()
+                            .stroke(Color.primary.opacity(0.2), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("高亮为\(color.rawValue)")
+        }
+
+        Divider()
+            .frame(height: 20)
+
+        Button {
+            removeHighlight()
+        } label: {
+            Image(systemName: "eraser")
+        }
+        .buttonStyle(.bordered)
+        .help("清除选中区域的高亮")
+    }
+
+    @ViewBuilder
+    private var handwritingTools: some View {
+        Text("笔盒")
+            .font(.caption)
+            .foregroundColor(.secondary)
+
+        ForEach(penToolManager.tools) { tool in
+            Button {
+                isEraserSelected = false
+                penToolManager.selectedToolID = tool.id
+            } label: {
+                Image(systemName: tool.displayIcon)
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .foregroundColor(tool.color)
+                    .background(
+                        Circle()
+                            .fill(!isEraserSelected && penToolManager.selectedToolID == tool.id ? Color.accentColor.opacity(0.2) : Color.clear)
+                    )
+                    .overlay(
+                        Circle()
+                            .stroke(!isEraserSelected && penToolManager.selectedToolID == tool.id ? Color.accentColor : Color.primary.opacity(0.2), lineWidth: !isEraserSelected && penToolManager.selectedToolID == tool.id ? 2 : 1)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(tool.name)
+        }
+
+        Button {
+            showPenToolEditor = true
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 14, weight: .medium))
+                .frame(width: 28, height: 28)
+                .foregroundColor(.primary)
+                .overlay(
+                    Circle()
+                        .stroke(Color.primary.opacity(0.2), lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("添加工具")
+
+        Divider()
+            .frame(height: 20)
+
+        Button {
+            isEraserSelected = true
+        } label: {
+            Image(systemName: "eraser")
+                .font(.system(size: 14, weight: .medium))
+                .frame(width: 28, height: 28)
+                .foregroundColor(.primary)
+                .background(
+                    Circle()
+                        .fill(isEraserSelected ? Color.accentColor.opacity(0.2) : Color.clear)
+                )
+                .overlay(
+                    Circle()
+                        .stroke(isEraserSelected ? Color.accentColor : Color.primary.opacity(0.2), lineWidth: isEraserSelected ? 2 : 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("橡皮擦")
+
+        if isEraserSelected {
+            Picker("橡皮擦模式", selection: $penToolManager.eraserMode) {
+                ForEach(EraserMode.allCases, id: \.self) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 120)
         }
     }
 
@@ -149,7 +281,289 @@ struct ReaderContainerView: View {
     }
 
     private func loadDocument() {
-        pdfDocument = record.loadPDFDocument()
+        let doc = record.loadPDFDocument()
+
+        // Clear any existing annotations from the PDF and migrate old highlights to SwiftData
+        if let document = doc {
+            for i in 0..<document.pageCount {
+                guard let page = document.page(at: i) else { continue }
+
+                let inkAnnotations = page.annotations.filter { $0.type?.contains("Ink") == true }
+                inkAnnotations.forEach { page.removeAnnotation($0) }
+
+                let highlightAnnotations = page.annotations.filter { $0.type == "Highlight" }
+                for annotation in highlightAnnotations {
+                    // Migrate existing PDF-embedded highlights to SwiftData before removal
+                    migrateHighlightToSwiftData(annotation, pageIndex: i)
+                    page.removeAnnotation(annotation)
+                }
+            }
+            try? modelContext.save()
+        }
+
+        pdfDocument = doc
+        rebuildAnnotations()
+    }
+
+    private func migrateHighlightToSwiftData(_ annotation: PDFAnnotation, pageIndex: Int) {
+        let bounds = annotation.bounds
+        let payload = HighlightAnnotationPayload(
+            boundsX: bounds.origin.x,
+            boundsY: bounds.origin.y,
+            boundsWidth: bounds.width,
+            boundsHeight: bounds.height,
+            colorHex: annotation.color.hexString
+        )
+        guard let data = try? JSONEncoder().encode(payload) else { return }
+
+        let newAnnotation = DocumentAnnotation(
+            pageIndex: pageIndex,
+            type: "highlight",
+            payloadData: data,
+            document: record
+        )
+        modelContext.insert(newAnnotation)
+    }
+
+    private func rebuildAnnotations() {
+        guard let document = pdfDocument else { return }
+
+        let records = record.annotations ?? []
+
+        for annotationRecord in records {
+            guard let page = document.page(at: annotationRecord.pageIndex) else { continue }
+
+            switch annotationRecord.type {
+            case "ink":
+                guard let payload = try? JSONDecoder().decode(InkAnnotationPayload.self, from: annotationRecord.payloadData) else { continue }
+                let annotation = createInkAnnotation(from: payload)
+                page.addAnnotation(annotation)
+            case "highlight":
+                guard let payload = try? JSONDecoder().decode(HighlightAnnotationPayload.self, from: annotationRecord.payloadData) else { continue }
+                let annotation = createHighlightAnnotation(from: payload)
+                page.addAnnotation(annotation)
+            default:
+                break
+            }
+        }
+    }
+
+    private func createHighlightAnnotation(from payload: HighlightAnnotationPayload) -> PDFAnnotation {
+        let bounds = NSRect(
+            x: payload.boundsX,
+            y: payload.boundsY,
+            width: payload.boundsWidth,
+            height: payload.boundsHeight
+        )
+        let annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
+        annotation.color = NSColor(hex: payload.colorHex) ?? .yellow
+        let highlightID = UUID()
+        annotation.userName = "highlight:\(highlightID)"
+        return annotation
+    }
+
+    private func createInkAnnotation(from payload: InkAnnotationPayload) -> PDFAnnotation {
+        let path = NSBezierPath()
+        if let first = payload.points.first {
+            path.move(to: first.cgPoint)
+            for point in payload.points.dropFirst() {
+                path.line(to: point.cgPoint)
+            }
+        }
+
+        var bounds = path.bounds
+        bounds = bounds.insetBy(dx: -5, dy: -5)
+
+        let annotation = PDFAnnotation(bounds: bounds, forType: .ink, withProperties: nil)
+        var color = NSColor(hex: payload.colorHex) ?? .black
+        if payload.isMarker {
+            color = color.withAlphaComponent(0.35)
+        }
+        annotation.color = color
+        annotation.border = PDFBorder()
+        annotation.border?.lineWidth = payload.lineWidth
+        annotation.userName = "ink:\(payload.strokeID):\(payload.isMarker ? "marker" : "pen")"
+
+        let translation = AffineTransform(translationByX: -bounds.origin.x, byY: -bounds.origin.y)
+        let transformedPath = path.copy() as! NSBezierPath
+        transformedPath.transform(using: translation)
+
+        let sel = NSSelectorFromString("addBezierPath:")
+        if annotation.responds(to: sel) {
+            annotation.perform(sel, with: transformedPath)
+        } else {
+            annotation.setValue([transformedPath], forKey: "paths")
+        }
+
+        return annotation
+    }
+
+    private func persistAnnotations(force: Bool = false) {
+        guard let document = pdfDocument else { return }
+
+        persistWorkItem?.cancel()
+        let context = modelContext
+        let currentRecord = record
+        let workItem = DispatchWorkItem {
+            var existingAnnotations = currentRecord.annotations ?? []
+            var updatedIDs: Set<UUID> = []
+
+            for i in 0..<document.pageCount {
+                guard let page = document.page(at: i) else { continue }
+
+                // MARK: - Ink annotations
+                let inkAnnotations = page.annotations.filter { $0.type?.contains("Ink") == true }
+                for annotation in inkAnnotations {
+                    guard let paths = annotation.value(forKey: "paths") as? [NSBezierPath],
+                          let userName = annotation.userName else { continue }
+
+                    let parts = userName.components(separatedBy: ":")
+                    guard parts.count >= 3,
+                          let strokeID = UUID(uuidString: parts[1]) else { continue }
+
+                    let styleRaw = parts[2]
+                    let isMarker = styleRaw == "marker"
+                    let pageOffset = annotation.bounds.origin
+
+                    var points: [InkPoint] = []
+                    for path in paths {
+                        var currentPoint = NSPoint.zero
+                        var pointBuffer = [NSPoint](repeating: .zero, count: 3)
+                        for j in 0..<path.elementCount {
+                            let type = path.element(at: j, associatedPoints: &pointBuffer)
+                            switch type {
+                            case .moveTo:
+                                currentPoint = pointBuffer[0]
+                                points.append(InkPoint(NSPoint(
+                                    x: currentPoint.x + pageOffset.x,
+                                    y: currentPoint.y + pageOffset.y
+                                )))
+                            case .lineTo:
+                                currentPoint = pointBuffer[0]
+                                points.append(InkPoint(NSPoint(
+                                    x: currentPoint.x + pageOffset.x,
+                                    y: currentPoint.y + pageOffset.y
+                                )))
+                            case .curveTo, .cubicCurveTo:
+                                currentPoint = pointBuffer[2]
+                                points.append(InkPoint(NSPoint(
+                                    x: currentPoint.x + pageOffset.x,
+                                    y: currentPoint.y + pageOffset.y
+                                )))
+                            case .quadraticCurveTo:
+                                currentPoint = pointBuffer[1]
+                                points.append(InkPoint(NSPoint(
+                                    x: currentPoint.x + pageOffset.x,
+                                    y: currentPoint.y + pageOffset.y
+                                )))
+                            case .closePath:
+                                break
+                            @unknown default:
+                                break
+                            }
+                        }
+                    }
+
+                    var uniquePoints: [InkPoint] = []
+                    for point in points {
+                        if let last = uniquePoints.last, last == point { continue }
+                        uniquePoints.append(point)
+                    }
+
+                    guard uniquePoints.count >= 2 else { continue }
+
+                    let payload = InkAnnotationPayload(
+                        strokeID: strokeID,
+                        colorHex: annotation.color.hexString,
+                        lineWidth: annotation.border?.lineWidth ?? 2,
+                        isMarker: isMarker,
+                        points: uniquePoints
+                    )
+
+                    if let data = try? JSONEncoder().encode(payload) {
+                        if let existing = existingAnnotations.first(where: { $0.id == strokeID }) {
+                            existing.pageIndex = i
+                            existing.payloadData = data
+                        } else {
+                            let newAnnotation = DocumentAnnotation(
+                                pageIndex: i,
+                                type: "ink",
+                                payloadData: data,
+                                document: currentRecord
+                            )
+                            newAnnotation.id = strokeID
+                            context.insert(newAnnotation)
+                            existingAnnotations.append(newAnnotation)
+                        }
+                        updatedIDs.insert(strokeID)
+                    }
+                }
+
+                // MARK: - Highlight annotations
+                let highlightAnnotations = page.annotations.filter { $0.type == "Highlight" }
+                for annotation in highlightAnnotations {
+                    let bounds = annotation.bounds
+                    let colorHex = annotation.color.hexString
+                    let payload = HighlightAnnotationPayload(
+                        boundsX: bounds.origin.x,
+                        boundsY: bounds.origin.y,
+                        boundsWidth: bounds.width,
+                        boundsHeight: bounds.height,
+                        colorHex: colorHex
+                    )
+
+                    let highlightID: UUID
+                    if let userName = annotation.userName,
+                       let idStr = userName.components(separatedBy: ":").last,
+                       let parsedID = UUID(uuidString: idStr) {
+                        highlightID = parsedID
+                    } else {
+                        highlightID = UUID()
+                        annotation.userName = "highlight:\(highlightID)"
+                    }
+
+                    if let data = try? JSONEncoder().encode(payload) {
+                        if let existing = existingAnnotations.first(where: { $0.id == highlightID }) {
+                            existing.pageIndex = i
+                            existing.payloadData = data
+                        } else {
+                            let newAnnotation = DocumentAnnotation(
+                                pageIndex: i,
+                                type: "highlight",
+                                payloadData: data,
+                                document: currentRecord
+                            )
+                            newAnnotation.id = highlightID
+                            context.insert(newAnnotation)
+                            existingAnnotations.append(newAnnotation)
+                        }
+                        updatedIDs.insert(highlightID)
+                    }
+                }
+            }
+
+            // Remove annotations that no longer exist in the PDF
+            let toRemove = existingAnnotations.filter { !updatedIDs.contains($0.id) }
+            for ann in toRemove {
+                context.delete(ann)
+                if let idx = existingAnnotations.firstIndex(where: { $0.id == ann.id }) {
+                    existingAnnotations.remove(at: idx)
+                }
+            }
+
+            do {
+                try context.save()
+            } catch {
+                print("[PersistAnnotations] Failed to save: \(error)")
+            }
+        }
+
+        persistWorkItem = workItem
+        if force {
+            workItem.perform()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: workItem)
+        }
     }
 
     private func updateLastOpened() {
@@ -170,10 +584,13 @@ struct ReaderContainerView: View {
 
             let annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
             annotation.color = color.nsColor
+            let highlightID = UUID()
+            annotation.userName = "highlight:\(highlightID)"
             page.addAnnotation(annotation)
         }
 
         pdfView.clearSelection()
+        persistAnnotations(force: true)
     }
 
     private func removeHighlight() {
@@ -192,5 +609,6 @@ struct ReaderContainerView: View {
         }
 
         pdfView.clearSelection()
+        persistAnnotations(force: true)
     }
 }

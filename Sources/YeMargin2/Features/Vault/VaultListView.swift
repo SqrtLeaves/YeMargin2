@@ -9,6 +9,8 @@ struct VaultListView: View {
     @State private var showCreateSheet = false
     @State private var newVaultName = ""
     @State private var selectedVault: Vault?
+    @State private var vaultToDelete: Vault?
+    @State private var showDeleteConfirmation = false
 
     var body: some View {
         NavigationSplitView {
@@ -16,6 +18,14 @@ struct VaultListView: View {
                 ForEach(vaults) { vault in
                     NavigationLink(value: vault) {
                         VaultRow(vault: vault)
+                    }
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            vaultToDelete = vault
+                            showDeleteConfirmation = true
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
                     }
                 }
                 .onDelete(perform: deleteVaults)
@@ -30,10 +40,22 @@ struct VaultListView: View {
                         Label("新建 Vault", systemImage: "folder.badge.plus")
                     }
                 }
+                ToolbarItem(placement: .destructiveAction) {
+                    Button {
+                        if let vault = selectedVault {
+                            vaultToDelete = vault
+                            showDeleteConfirmation = true
+                        }
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                    .disabled(selectedVault == nil)
+                }
             }
         } detail: {
             if let vault = selectedVault {
                 LibraryView(vault: vault, navigationPath: $navigationPath)
+                    .id(vault.id)
             } else {
                 emptyState
             }
@@ -54,6 +76,41 @@ struct VaultListView: View {
                 }
             }
         }
+        .alert("确认删除", isPresented: $showDeleteConfirmation, presenting: vaultToDelete) { vault in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                deleteVault(vault)
+            }
+        } message: { vault in
+            Text("删除 Vault “\(vault.name)” 将同时删除其所有文档、文件夹和数据。此操作不可撤销。")
+        }
+    }
+
+    private func deleteVault(_ vault: Vault) {
+        Task {
+            do {
+                try await VaultManager.shared.deleteVault(vault: vault)
+                await MainActor.run {
+                    if selectedVault?.id == vault.id {
+                        selectedVault = nil
+                    }
+                    if let docs = vault.documents {
+                        for doc in docs {
+                            modelContext.delete(doc)
+                        }
+                    }
+                    if let folders = vault.folders {
+                        for folder in folders {
+                            modelContext.delete(folder)
+                        }
+                    }
+                    modelContext.delete(vault)
+                    try? modelContext.save()
+                }
+            } catch {
+                print("删除 Vault 失败: \(error)")
+            }
+        }
     }
 
     private var emptyState: some View {
@@ -71,11 +128,7 @@ struct VaultListView: View {
     private func deleteVaults(offsets: IndexSet) {
         for index in offsets {
             let vault = vaults[index]
-            Task {
-                try? await VaultManager.shared.deleteVault(vault: vault)
-                modelContext.delete(vault)
-                try? modelContext.save()
-            }
+            deleteVault(vault)
         }
     }
 }
