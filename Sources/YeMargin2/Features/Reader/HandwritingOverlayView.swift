@@ -44,7 +44,47 @@ class HandwritingOverlayView: NSView {
     private var editingAnnotation: PDFAnnotation?
     private var editingPage: PDFPage?
 
+    // Custom text rendering layers (to bypass PDFKit's forced yellow background on FreeText)
+    private var textLayers: [UUID: CATextLayer] = [:]
+    private var scaleObserver: NSKeyValueObservation?
+    private var scrollObserver: NSObjectProtocol?
+
     override var acceptsFirstResponder: Bool { true }
+
+    deinit {
+        if let observer = scrollObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func setupPDFView(_ pdfView: PDFView) {
+        self.pdfView = pdfView
+        scaleObserver = pdfView.observe(\.scaleFactor, options: [.new]) { [weak self] _, _ in
+            self?.syncTextLayers()
+            self?.drawSelectionFrame()
+            self?.updateActiveTextEditorFrame()
+        }
+        if let scrollView = pdfView.subviews.first(where: { $0 is NSScrollView }) as? NSScrollView {
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            scrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                self?.syncTextLayers()
+                self?.drawSelectionFrame()
+                self?.updateActiveTextEditorFrame()
+            }
+        }
+    }
+
+    private func updateActiveTextEditorFrame() {
+        guard let pdfView = pdfView,
+              let annotation = editingAnnotation,
+              let page = editingPage else { return }
+        let viewBounds = pdfView.convert(annotation.bounds, from: page)
+        activeTextEditorContainer?.frame = viewBounds
+    }
 
     // MARK: - Public
 
@@ -72,6 +112,7 @@ class HandwritingOverlayView: NSView {
 
         forceRedraw(pdfView: pdfView, page: page)
         onAnnotationChanged?()
+        syncTextLayers()
     }
 
     func beginEditingAnnotation(_ annotation: PDFAnnotation, on page: PDFPage) {
@@ -115,10 +156,65 @@ class HandwritingOverlayView: NSView {
 
         window?.makeFirstResponder(textView)
         textView.selectAll(nil)
+
+        // Hide the corresponding CATextLayer while editing to avoid double text
+        if let userName = annotation.userName,
+           let textID = UUID(uuidString: userName.replacingOccurrences(of: "text:", with: "")) {
+            textLayers[textID]?.isHidden = true
+        }
     }
 
     func updateSelection() {
+        syncTextLayers()
         drawSelectionFrame()
+    }
+
+    func syncTextLayers() {
+        guard let pdfView = pdfView, let document = pdfView.document else { return }
+
+        var currentIDs: Set<UUID> = []
+
+        for i in 0..<document.pageCount {
+            guard let page = document.page(at: i) else { continue }
+            for annotation in page.annotations {
+                guard annotation.type == "FreeText",
+                      let userName = annotation.userName,
+                      let textID = UUID(uuidString: userName.replacingOccurrences(of: "text:", with: "")) else { continue }
+
+                currentIDs.insert(textID)
+                let viewBounds = pdfView.convert(annotation.bounds, from: page)
+
+                if let existingLayer = textLayers[textID] {
+                    existingLayer.frame = viewBounds
+                    existingLayer.string = annotation.contents ?? ""
+                    existingLayer.fontSize = annotation.font?.pointSize ?? 16
+                    existingLayer.foregroundColor = (annotation.fontColor ?? .black).cgColor
+                    existingLayer.isHidden = false
+                } else {
+                    let textLayer = CATextLayer()
+                    textLayer.frame = viewBounds
+                    textLayer.string = annotation.contents ?? ""
+                    textLayer.fontSize = annotation.font?.pointSize ?? 16
+                    textLayer.foregroundColor = (annotation.fontColor ?? .black).cgColor
+                    textLayer.backgroundColor = NSColor.clear.cgColor
+                    textLayer.isWrapped = true
+                    textLayer.alignmentMode = .left
+                    textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+                    if let font = annotation.font {
+                        textLayer.font = CTFontCreateWithFontDescriptor(font.fontDescriptor as CTFontDescriptor, 0, nil)
+                    }
+                    layer?.addSublayer(textLayer)
+                    textLayers[textID] = textLayer
+                }
+            }
+        }
+
+        // Remove layers for deleted annotations
+        let idsToRemove = textLayers.keys.filter { !currentIDs.contains($0) }
+        for id in idsToRemove {
+            textLayers[id]?.removeFromSuperlayer()
+            textLayers.removeValue(forKey: id)
+        }
     }
 
     // MARK: - Mouse Events
@@ -377,6 +473,7 @@ class HandwritingOverlayView: NSView {
 
             let pageRect = pdfView.convert(viewRect, to: page)
             onTextBoxDrawn?(page, pageRect)
+            syncTextLayers()
             textBoxStartPage = nil
             return
         }
@@ -388,6 +485,7 @@ class HandwritingOverlayView: NSView {
             }
             dragAnnotationID = nil
             dragStartPage = nil
+            syncTextLayers()
             return
         }
 
@@ -399,6 +497,7 @@ class HandwritingOverlayView: NSView {
             }
             dragAnnotationID = nil
             dragStartPage = nil
+            syncTextLayers()
             return
         }
 

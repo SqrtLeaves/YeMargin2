@@ -90,6 +90,8 @@ struct ReaderContainerView: View {
                             annotation.font = NSFont.systemFont(ofSize: 16)
                             annotation.fontColor = .black
                             annotation.interiorColor = .clear
+                            annotation.color = .clear
+                            annotation.setValue(true, forKey: "hidden")
                             let textID = UUID()
                             annotation.userName = "text:\(textID)"
                             page.addAnnotation(annotation)
@@ -97,6 +99,7 @@ struct ReaderContainerView: View {
                             DispatchQueue.main.async {
                                 if let pdfView = pdfView,
                                    let overlay = pdfView.superview?.subviews.first(where: { $0 is HandwritingOverlayView }) as? HandwritingOverlayView {
+                                    overlay.syncTextLayers()
                                     overlay.beginEditingAnnotation(annotation, on: page)
                                     if let id = UUID(uuidString: annotation.userName?.replacingOccurrences(of: "text:", with: "") ?? "") {
                                         selectedTextID = id
@@ -425,9 +428,10 @@ struct ReaderContainerView: View {
         annotation.contents = payload.content
         annotation.font = NSFont.systemFont(ofSize: payload.fontSize)
         annotation.fontColor = NSColor(hex: payload.colorHex) ?? .black
-        annotation.userName = "text:\(payload.textID)"
-        annotation.interiorColor = NSColor.white.withAlphaComponent(0.01)
+        annotation.interiorColor = .clear
         annotation.color = .clear
+        annotation.setValue(true, forKey: "hidden")
+        annotation.userName = "text:\(payload.textID)"
         return annotation
     }
 

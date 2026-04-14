@@ -47,7 +47,7 @@ struct PDFKitView: NSViewRepresentable {
         pdfView.translatesAutoresizingMaskIntoConstraints = false
 
         let overlay = HandwritingOverlayView()
-        overlay.pdfView = pdfView
+        overlay.setupPDFView(pdfView)
         overlay.activePenTool = activePenTool
         overlay.isEraserSelected = isEraserSelected
         overlay.eraserMode = eraserMode
@@ -106,6 +106,7 @@ struct PDFKitView: NSViewRepresentable {
             overlay.onTextMoved = onTextMoved
             overlay.onTextResized = onTextResized
             overlay.updateSelection()
+            overlay.syncTextLayers()
         }
 
         if let pdfView = context.coordinator.pdfView, pdfView.document != document {
