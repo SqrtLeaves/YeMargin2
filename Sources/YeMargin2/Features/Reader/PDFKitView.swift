@@ -106,7 +106,6 @@ struct PDFKitView: NSViewRepresentable {
             overlay.onTextMoved = onTextMoved
             overlay.onTextResized = onTextResized
             overlay.updateSelection()
-            overlay.syncTextLayers()
         }
 
         if let pdfView = context.coordinator.pdfView, pdfView.document != document {

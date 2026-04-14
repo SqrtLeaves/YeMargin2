@@ -44,38 +44,38 @@ class HandwritingOverlayView: NSView {
     private var editingAnnotation: PDFAnnotation?
     private var editingPage: PDFPage?
 
-    // Custom text rendering layers (to bypass PDFKit's forced yellow background on FreeText)
-    private var textLayers: [UUID: CATextLayer] = [:]
-    private var scaleObserver: NSKeyValueObservation?
-    private var scrollObserver: NSObjectProtocol?
+    private var displayTimer: DispatchSourceTimer?
 
     override var acceptsFirstResponder: Bool { true }
 
     deinit {
-        if let observer = scrollObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        stopDisplayTimer()
     }
 
     func setupPDFView(_ pdfView: PDFView) {
         self.pdfView = pdfView
-        scaleObserver = pdfView.observe(\.scaleFactor, options: [.new]) { [weak self] _, _ in
-            self?.syncTextLayers()
-            self?.drawSelectionFrame()
-            self?.updateActiveTextEditorFrame()
-        }
-        if let scrollView = pdfView.subviews.first(where: { $0 is NSScrollView }) as? NSScrollView {
-            scrollView.contentView.postsBoundsChangedNotifications = true
-            scrollObserver = NotificationCenter.default.addObserver(
-                forName: NSView.boundsDidChangeNotification,
-                object: scrollView.contentView,
-                queue: .main
-            ) { [weak self] _ in
-                self?.syncTextLayers()
-                self?.drawSelectionFrame()
-                self?.updateActiveTextEditorFrame()
+        startDisplayTimer()
+    }
+
+    private func startDisplayTimer() {
+        guard displayTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .global())
+        timer.schedule(deadline: .now(), repeating: .milliseconds(16))
+        timer.setEventHandler { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.setNeedsDisplay(self.bounds)
+                self.drawSelectionFrame()
+                self.updateActiveTextEditorFrame()
             }
         }
+        timer.resume()
+        displayTimer = timer
+    }
+
+    private func stopDisplayTimer() {
+        displayTimer?.cancel()
+        displayTimer = nil
     }
 
     private func updateActiveTextEditorFrame() {
@@ -112,7 +112,7 @@ class HandwritingOverlayView: NSView {
 
         forceRedraw(pdfView: pdfView, page: page)
         onAnnotationChanged?()
-        syncTextLayers()
+        setNeedsDisplay(bounds)
     }
 
     func beginEditingAnnotation(_ annotation: PDFAnnotation, on page: PDFPage) {
@@ -156,64 +156,41 @@ class HandwritingOverlayView: NSView {
 
         window?.makeFirstResponder(textView)
         textView.selectAll(nil)
-
-        // Hide the corresponding CATextLayer while editing to avoid double text
-        if let userName = annotation.userName,
-           let textID = UUID(uuidString: userName.replacingOccurrences(of: "text:", with: "")) {
-            textLayers[textID]?.isHidden = true
-        }
     }
 
     func updateSelection() {
-        syncTextLayers()
         drawSelectionFrame()
     }
 
-    func syncTextLayers() {
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
         guard let pdfView = pdfView, let document = pdfView.document else { return }
-
-        var currentIDs: Set<UUID> = []
 
         for i in 0..<document.pageCount {
             guard let page = document.page(at: i) else { continue }
             for annotation in page.annotations {
                 guard annotation.type == "FreeText",
-                      let userName = annotation.userName,
-                      let textID = UUID(uuidString: userName.replacingOccurrences(of: "text:", with: "")) else { continue }
+                      annotation.userName != nil else { continue }
 
-                currentIDs.insert(textID)
+                // Skip the one currently being edited (NSTextView handles that)
+                if let editing = editingAnnotation,
+                   editing.userName == annotation.userName { continue }
+
                 let viewBounds = pdfView.convert(annotation.bounds, from: page)
+                guard dirtyRect.intersects(viewBounds) else { continue }
 
-                if let existingLayer = textLayers[textID] {
-                    existingLayer.frame = viewBounds
-                    existingLayer.string = annotation.contents ?? ""
-                    existingLayer.fontSize = annotation.font?.pointSize ?? 16
-                    existingLayer.foregroundColor = (annotation.fontColor ?? .black).cgColor
-                    existingLayer.isHidden = false
-                } else {
-                    let textLayer = CATextLayer()
-                    textLayer.frame = viewBounds
-                    textLayer.string = annotation.contents ?? ""
-                    textLayer.fontSize = annotation.font?.pointSize ?? 16
-                    textLayer.foregroundColor = (annotation.fontColor ?? .black).cgColor
-                    textLayer.backgroundColor = NSColor.clear.cgColor
-                    textLayer.isWrapped = true
-                    textLayer.alignmentMode = .left
-                    textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-                    if let font = annotation.font {
-                        textLayer.font = CTFontCreateWithFontDescriptor(font.fontDescriptor as CTFontDescriptor, 0, nil)
-                    }
-                    layer?.addSublayer(textLayer)
-                    textLayers[textID] = textLayer
-                }
+                let text = annotation.contents ?? ""
+                let font = annotation.font ?? NSFont.systemFont(ofSize: 16)
+                let color = annotation.fontColor ?? .black
+                let paragraphStyle = NSMutableParagraphStyle()
+                paragraphStyle.alignment = .left
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: color,
+                    .paragraphStyle: paragraphStyle
+                ]
+                NSAttributedString(string: text, attributes: attributes).draw(in: viewBounds)
             }
-        }
-
-        // Remove layers for deleted annotations
-        let idsToRemove = textLayers.keys.filter { !currentIDs.contains($0) }
-        for id in idsToRemove {
-            textLayers[id]?.removeFromSuperlayer()
-            textLayers.removeValue(forKey: id)
         }
     }
 
@@ -391,38 +368,46 @@ class HandwritingOverlayView: NSView {
 
             if let annotation = findTextAnnotation(by: annotationID) {
                 var newBounds = dragStartBounds
+                let oldW = dragStartBounds.width
+                let oldH = dragStartBounds.height
+                let denom = oldW * oldW + oldH * oldH
+                let minK = max(20.0 / oldW, 20.0 / oldH)
                 switch resizeHandleIndex {
                 case 0: // top-left
-                    newBounds.origin.x += deltaX
-                    newBounds.size.width -= deltaX
-                    newBounds.origin.y += deltaY
-                    newBounds.size.height -= deltaY
+                    let k = max(minK, 1.0 + (-oldW * deltaX + oldH * deltaY) / denom)
+                    let w = oldW * k
+                    let h = oldH * k
+                    newBounds = NSRect(x: dragStartBounds.maxX - w, y: dragStartBounds.minY, width: w, height: h)
                 case 1: // top-center
-                    newBounds.origin.y += deltaY
-                    newBounds.size.height -= deltaY
+                    let newHeight = max(20, dragStartBounds.height + deltaY)
+                    newBounds = NSRect(x: dragStartBounds.minX, y: dragStartBounds.minY, width: dragStartBounds.width, height: newHeight)
                 case 2: // top-right
-                    newBounds.size.width += deltaX
-                    newBounds.origin.y += deltaY
-                    newBounds.size.height -= deltaY
+                    let k = max(minK, 1.0 + (oldW * deltaX + oldH * deltaY) / denom)
+                    let w = oldW * k
+                    let h = oldH * k
+                    newBounds = NSRect(x: dragStartBounds.minX, y: dragStartBounds.minY, width: w, height: h)
                 case 3: // middle-left
-                    newBounds.origin.x += deltaX
-                    newBounds.size.width -= deltaX
+                    let newWidth = max(20, dragStartBounds.width - deltaX)
+                    newBounds = NSRect(x: dragStartBounds.maxX - newWidth, y: dragStartBounds.minY, width: newWidth, height: dragStartBounds.height)
                 case 4: // middle-right
-                    newBounds.size.width += deltaX
+                    let newWidth = max(20, dragStartBounds.width + deltaX)
+                    newBounds = NSRect(x: dragStartBounds.minX, y: dragStartBounds.minY, width: newWidth, height: dragStartBounds.height)
                 case 5: // bottom-left
-                    newBounds.origin.x += deltaX
-                    newBounds.size.width -= deltaX
-                    newBounds.size.height += deltaY
+                    let k = max(minK, 1.0 + (-oldW * deltaX - oldH * deltaY) / denom)
+                    let w = oldW * k
+                    let h = oldH * k
+                    newBounds = NSRect(x: dragStartBounds.maxX - w, y: dragStartBounds.maxY - h, width: w, height: h)
                 case 6: // bottom-center
-                    newBounds.size.height += deltaY
+                    let newHeight = max(20, dragStartBounds.height - deltaY)
+                    newBounds = NSRect(x: dragStartBounds.minX, y: dragStartBounds.maxY - newHeight, width: dragStartBounds.width, height: newHeight)
                 case 7: // bottom-right
-                    newBounds.size.width += deltaX
-                    newBounds.size.height += deltaY
+                    let k = max(minK, 1.0 + (oldW * deltaX - oldH * deltaY) / denom)
+                    let w = oldW * k
+                    let h = oldH * k
+                    newBounds = NSRect(x: dragStartBounds.minX, y: dragStartBounds.maxY - h, width: w, height: h)
                 default:
                     break
                 }
-                newBounds.size.width = max(20, newBounds.size.width)
-                newBounds.size.height = max(20, newBounds.size.height)
                 annotation.bounds = newBounds
                 forceRedraw(pdfView: pdfView, page: page)
                 drawSelectionFrame()
@@ -473,7 +458,7 @@ class HandwritingOverlayView: NSView {
 
             let pageRect = pdfView.convert(viewRect, to: page)
             onTextBoxDrawn?(page, pageRect)
-            syncTextLayers()
+            setNeedsDisplay(bounds)
             textBoxStartPage = nil
             return
         }
@@ -485,7 +470,7 @@ class HandwritingOverlayView: NSView {
             }
             dragAnnotationID = nil
             dragStartPage = nil
-            syncTextLayers()
+            setNeedsDisplay(bounds)
             return
         }
 
@@ -497,7 +482,7 @@ class HandwritingOverlayView: NSView {
             }
             dragAnnotationID = nil
             dragStartPage = nil
-            syncTextLayers()
+            setNeedsDisplay(bounds)
             return
         }
 

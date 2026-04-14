@@ -1,5 +1,16 @@
 import Foundation
 import AppKit
+import PDFKit
+
+/// A FreeText annotation that PDFKit will never render on screen.
+/// We use this to store text-annotation data while drawing the text ourselves via CATextLayer,
+/// avoiding PDFKit's forced yellow background on native FreeText annotations.
+class HiddenFreeTextAnnotation: PDFAnnotation {
+    override var shouldDisplay: Bool {
+        get { false }
+        set { /* PDFKit requires a setter because the base property is read-write; we ignore writes. */ }
+    }
+}
 
 struct InkPoint: Codable, Equatable {
     let x: CGFloat

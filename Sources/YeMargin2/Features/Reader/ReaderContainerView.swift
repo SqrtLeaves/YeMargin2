@@ -85,13 +85,10 @@ struct ReaderContainerView: View {
                             persistAnnotations()
                         },
                         onTextBoxDrawn: { page, rect in
-                            let annotation = PDFAnnotation(bounds: rect, forType: .freeText, withProperties: nil)
+                            let annotation = HiddenFreeTextAnnotation(bounds: rect, forType: .freeText, withProperties: nil)
                             annotation.contents = ""
                             annotation.font = NSFont.systemFont(ofSize: 16)
                             annotation.fontColor = .black
-                            annotation.interiorColor = .clear
-                            annotation.color = .clear
-                            annotation.setValue(true, forKey: "hidden")
                             let textID = UUID()
                             annotation.userName = "text:\(textID)"
                             page.addAnnotation(annotation)
@@ -99,7 +96,6 @@ struct ReaderContainerView: View {
                             DispatchQueue.main.async {
                                 if let pdfView = pdfView,
                                    let overlay = pdfView.superview?.subviews.first(where: { $0 is HandwritingOverlayView }) as? HandwritingOverlayView {
-                                    overlay.syncTextLayers()
                                     overlay.beginEditingAnnotation(annotation, on: page)
                                     if let id = UUID(uuidString: annotation.userName?.replacingOccurrences(of: "text:", with: "") ?? "") {
                                         selectedTextID = id
@@ -424,13 +420,10 @@ struct ReaderContainerView: View {
             width: payload.boundsWidth,
             height: payload.boundsHeight
         )
-        let annotation = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
+        let annotation = HiddenFreeTextAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
         annotation.contents = payload.content
         annotation.font = NSFont.systemFont(ofSize: payload.fontSize)
         annotation.fontColor = NSColor(hex: payload.colorHex) ?? .black
-        annotation.interiorColor = .clear
-        annotation.color = .clear
-        annotation.setValue(true, forKey: "hidden")
         annotation.userName = "text:\(payload.textID)"
         return annotation
     }
